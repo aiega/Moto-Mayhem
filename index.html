@@ -1,0 +1,484 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"/>
+  <title>Aaron’s Moto Mayhem</title>
+  <style>
+    html,body{margin:0;padding:0;background:#0b0b0f;overflow:hidden;font-family:system-ui,Segoe UI,Roboto,Arial}
+    #game{touch-action:none}
+    .ui {
+      position: fixed; left: 0; right: 0; bottom: 10px; display: flex;
+      justify-content: space-between; gap: 10px; padding: 0 10px; pointer-events: none;
+    }
+    .pad { pointer-events: auto; width: 88px; height: 88px; border-radius: 12px; background:#121216aa; display:grid; place-items:center; backdrop-filter: blur(6px); }
+    .btn { width: 74px; height: 74px; border-radius: 10px; background:#1f1f24; color:#fff; font-weight:700; display:grid; place-items:center; user-select:none; }
+    .btn:active{transform: scale(0.98)}
+    .cluster { display:flex; gap:10px; }
+    .small { width: 60px; height: 60px; border-radius: 10px; }
+    .label { position:fixed; top:8px; left:10px; color:#c9c9d9; font-size:12px; opacity:.8 }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.0/dist/phaser.min.js"></script>
+</head>
+<body>
+  <div id="game"></div>
+  <div class="label">Controls: ←/→ tilt • ↑ throttle • ↓ brake • R reset • ESC back</div>
+  <!-- Mobile controls (show only in Game scene via JS toggling visibility) -->
+  <div class="ui" id="touchUI" style="display:none;">
+    <div class="cluster">
+      <div class="pad"><div class="btn small" data-act="left">⟵</div></div>
+      <div class="pad"><div class="btn small" data-act="right">⟶</div></div>
+    </div>
+    <div class="cluster">
+      <div class="pad"><div class="btn" data-act="brake">⎋</div></div>
+      <div class="pad"><div class="btn" data-act="gas">⤊</div></div>
+    </div>
+  </div>
+<script>
+(() => {
+  const W = Math.min(window.innerWidth, 960);
+  const H = Math.min(window.innerHeight, 540) * (window.innerWidth < 768 ? 1 : 1.1);
+
+  // Global game data (shared)
+  const GameData = {
+    volume: 0.6,
+    bikeColor: 0xff2222,
+    courseIndex: 0,
+    courses: [
+      { key:'inferno', name:'🔥 Desert Inferno', build:'courseInferno' },
+      { key:'skull',   name:'💀 Skull Canyon',  build:'courseSkull'   },
+      { key:'neon',    name:'⚡ Neon Wasteland',build:'courseNeon'    },
+      { key:'harbor',  name:'🌊 Harbor Havoc',  build:'courseHarbor'  },
+    ]
+  };
+
+  // WebAudio: simple engine hum tied to throttle + volume
+  let audioCtx=null, engineOsc=null, engineGain=null;
+  function ensureAudio(){
+    if(audioCtx) return;
+    const ctx = new (window.AudioContext||window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type='sawtooth'; osc.frequency.value=40; // base idle
+    gain.gain.value=0.0;
+    osc.connect(gain).connect(ctx.destination);
+    osc.start();
+    audioCtx=ctx; engineOsc=osc; engineGain=gain;
+  }
+  function setEngine(amount=0){ // 0..1
+    if(!engineOsc) return;
+    engineOsc.frequency.setTargetAtTime(40 + amount*120, audioCtx.currentTime, 0.05);
+    engineGain.gain.setTargetAtTime(amount * GameData.volume * 0.25, audioCtx.currentTime, 0.05);
+  }
+  function setMasterVolume(v){
+    GameData.volume = v;
+    // engine gain responder will pick up new volume on next setEngine call
+  }
+
+  // Common helpers
+  function textShadow(scene, msg, x, y, size=48, color='#ff3b3b') {
+    const t1 = scene.add.text(x+2, y+2, msg, {fontSize:size, color:'#000', fontStyle:'900', fontFamily:'Impact, system-ui'}).setOrigin(0.5);
+    const t2 = scene.add.text(x, y, msg, {fontSize:size, color, fontStyle:'900', fontFamily:'Impact, system-ui'}).setOrigin(0.5);
+    return [t1,t2];
+  }
+  function skullFlameBanner(scene, title, subtitle) {
+    const g = scene.add.graphics();
+    const w = scene.scale.width, h = scene.scale.height;
+    g.fillStyle(0x0f0f14, 1).fillRect(0,0,w,110);
+    const flames = '🔥🔥🔥🔥🔥🔥🔥';
+    scene.add.text(12, 10, '💀 ' + flames + ' 💀', {fontSize:22, color:'#ffb84d'});
+    scene.add.text(w-12, 10, '💀 ' + flames + ' 💀', {fontSize:22, color:'#ffb84d'}).setOrigin(1,0);
+    textShadow(scene, title, w/2, 54, 54, '#ff4d4d');
+    scene.add.text(w/2, 96, subtitle, {fontSize:16, color:'#d0d0e0'}).setOrigin(0.5);
+  }
+
+  class MainMenu extends Phaser.Scene {
+    constructor(){ super('MainMenu'); }
+    create(){
+      this.cameras.main.setBackgroundColor('#0b0b0f');
+      skullFlameBanner(this, "AARON’S MOTO MAYHEM", "Badass stunts. Ramps. Loops. Win or burn.");
+
+      const w = this.scale.width, h = this.scale.height;
+      // Decorative skull + flames
+      this.add.text(w/2, h*0.38, '💀🔥💀', {fontSize:64}).setOrigin(0.5).setAlpha(0.9);
+
+      const mkBtn = (label, y, cb) => {
+        const btn = this.add.rectangle(w/2, y, 220, 56, 0x1b1b22, 1).setStrokeStyle(3, 0xff3b3b).setInteractive({useHandCursor:true});
+        this.add.text(w/2, y, label, {fontSize:24, color:'#ffffff', fontFamily:'Impact'}).setOrigin(0.5);
+        btn.on('pointerup', () => { this.sound.play('ui', {volume: GameData.volume*0.6}); cb(); });
+        return btn;
+      };
+
+      mkBtn('PLAY', h*0.58, () => this.scene.start('CourseSelect'));
+      mkBtn('SETTINGS', h*0.69, () => this.scene.start('Settings'));
+
+      // Simple UI blip
+      this.sound.add('ui');
+      this.input.keyboard.on('keydown-ENTER', () => this.scene.start('CourseSelect'));
+    }
+    preload(){
+      // Tiny synthesized UI blip via AudioBuffer? Use simple silent sound via data URI fallback
+      // We'll just register an empty sound and rely on WebAudio for engine.
+      this.load.audio('ui', ['data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAAAAA']);
+    }
+  }
+
+  class CourseSelect extends Phaser.Scene {
+    constructor(){ super('CourseSelect'); }
+    create(){
+      this.cameras.main.setBackgroundColor('#0b0b0f');
+      skullFlameBanner(this, "CHOOSE YOUR ARENA", "Pick a course. Eat danger for breakfast.");
+
+      const w=this.scale.width, h=this.scale.height;
+      const cols = 2, gapX = w*0.22, gapY = 110, startX = w/2 - gapX*0.5, startY = h*0.36;
+
+      GameData.courses.forEach((c, i) => {
+        const col = i%cols, row = Math.floor(i/cols);
+        const x = startX + col*gapX;
+        const y = startY + row*gapY;
+
+        const card = this.add.rectangle(x, y, 240, 80, 0x15151b).setStrokeStyle(3, 0x8b2635).setInteractive({useHandCursor:true});
+        const label = this.add.text(x, y-10, c.name, {fontSize:18, color:'#fff', fontFamily:'Impact'}).setOrigin(0.5);
+        const desc  = this.add.text(x, y+18, this.describeCourse(i), {fontSize:12, color:'#c9c9d9'}).setOrigin(0.5);
+
+        card.on('pointerup', () => {
+          GameData.courseIndex = i;
+          this.scene.start('Game');
+        });
+      });
+
+      this.input.keyboard.on('keydown-ESC', ()=>this.scene.start('MainMenu'));
+    }
+    describeCourse(i){
+      switch(i){
+        case 0: return 'Sand ramps, steep kicker, mid loop';
+        case 1: return 'Bone-bridge, skull loop, cliff drops';
+        case 2: return 'Neon rails, twin loops, speed pads';
+        case 3: return 'Ship crates, pier gaps, spiral loop';
+        default: return '';
+      }
+    }
+  }
+
+  class Settings extends Phaser.Scene {
+    constructor(){ super('Settings'); }
+    create(){
+      this.cameras.main.setBackgroundColor('#0b0b0f');
+      skullFlameBanner(this, "SETTINGS", "Tune your roar. Pick your poison.");
+
+      const w=this.scale.width, h=this.scale.height;
+
+      // Volume
+      this.add.text(w/2-160, h*0.4, 'Volume', {fontSize:18, color:'#ffffff'}).setOrigin(0,0.5);
+      const volTrack = this.add.rectangle(w/2-20, h*0.4, 240, 6, 0x2a2a35).setOrigin(0,0.5);
+      const volKnob  = this.add.rectangle(w/2-20 + 240*GameData.volume, h*0.4, 14, 22, 0xff3b3b).setOrigin(0.5);
+      volTrack.setInteractive();
+      const setVol = (px) => {
+        const left = volTrack.getTopLeft().x, right = volTrack.getTopRight().x;
+        let t = Phaser.Math.Clamp((px-left)/(right-left), 0, 1);
+        volKnob.x = left + t*(right-left);
+        setMasterVolume(t);
+      };
+      volTrack.on('pointerdown', (p)=>{ setVol(p.worldX); ensureAudio(); });
+      this.input.on('pointermove', (p)=>{ if(p.isDown && p.buttons===1 && p.worldY>0) setVol(p.worldX); });
+
+      // Bike color choices
+      this.add.text(w/2-160, h*0.55, 'Bike Color', {fontSize:18, color:'#ffffff'}).setOrigin(0,0.5);
+      const colors = [0xff2222, 0x22c1ff, 0x18ff6a, 0xffc400, 0xb36bff, 0xffffff];
+      colors.forEach((c,i)=>{
+        const x = w/2-20 + i*34;
+        const y = h*0.55;
+        const swatch = this.add.rectangle(x, y, 26, 26, c).setStrokeStyle(2, 0x2a2a35).setInteractive({useHandCursor:true});
+        if(c===GameData.bikeColor) swatch.setStrokeStyle(3, 0xff3b3b);
+        swatch.on('pointerup', ()=>{
+          GameData.bikeColor=c;
+          this.scene.restart(); // quick refresh to show selection ring
+        });
+      });
+
+      const back = this.add.rectangle(w/2, h*0.78, 200, 50, 0x1b1b22).setStrokeStyle(3, 0xff3b3b).setInteractive({useHandCursor:true});
+      this.add.text(w/2, h*0.78, 'BACK', {fontSize:20, color:'#fff', fontFamily:'Impact'}).setOrigin(0.5);
+      back.on('pointerup', ()=>this.scene.start('MainMenu'));
+      this.input.keyboard.on('keydown-ESC', ()=>this.scene.start('MainMenu'));
+    }
+  }
+
+  class Game extends Phaser.Scene {
+    constructor(){ super('Game'); }
+    create(){
+      ensureAudio();
+
+      // Mobile controls UI toggle
+      document.getElementById('touchUI').style.display = (this.game.device.os.android || this.game.device.os.iOS) ? 'flex':'none';
+
+      // World + camera
+      this.cameras.main.setBackgroundColor('#07070a');
+      this.matter.world.setGravity(0, 1.2);
+
+      // Build course
+      const idx = GameData.courseIndex;
+      const builder = [this.courseInferno, this.courseSkull, this.courseNeon, this.courseHarbor][idx].bind(this);
+      const startX = builder();
+
+      // Create bike
+      this.bike = this.buildBike(startX, -80, GameData.bikeColor);
+      this.followTarget = this.add.rectangle(0,0,1,1,0x000000,0); // for smoother camera follow
+      this.cameras.main.startFollow(this.followTarget, true, 0.08, 0.08);
+      this.cameras.main.setZoom(1);
+
+      // Controls
+      this.keys = this.input.keyboard.addKeys('LEFT,RIGHT,UP,DOWN,R,ESC');
+      this.touchState = { left:false, right:false, gas:false, brake:false };
+      this.setupTouchControls();
+
+      // HUD
+      const title = GameData.courses[idx].name;
+      this.hud = this.add.text(12, 12, title, {fontSize:16, color:'#e0e0ff'}).setScrollFactor(0).setDepth(1000);
+
+      // Escape to course select
+      this.input.keyboard.on('keydown-ESC', ()=>this.scene.start('CourseSelect'));
+    }
+
+    setupTouchControls(){
+      const ui = document.getElementById('touchUI');
+      const set = (act, v)=>{ this.touchState[act]=v; setEngine(this.throttleAmount()); };
+      ['left','right','gas','brake'].forEach(act=>{
+        const btn = Array.from(ui.querySelectorAll('.btn')).find(b=>b.dataset.act===act);
+        if(!btn) return;
+        const on = ()=>set(act,true), off=()=>set(act,false);
+        // Mouse + touch
+        btn.onpointerdown = on;
+        btn.onpointerup = off;
+        btn.onpointercancel = off;
+        btn.onpointerleave = off;
+      });
+    }
+
+    throttleAmount(){
+      const gas = this.keys.UP.isDown || this.touchState.gas ? 1 : 0;
+      return gas;
+    }
+
+    update(){
+      const { chassis, wheelF, wheelR } = this.bike;
+
+      // Read controls
+      const left = this.keys.LEFT.isDown || this.touchState.left;
+      const right= this.keys.RIGHT.isDown || this.touchState.right;
+      const gas  = this.keys.UP.isDown || this.touchState.gas;
+      const brake= this.keys.DOWN.isDown || this.touchState.brake;
+
+      // Engine / volume
+      setEngine(gas ? 1 : 0.15);
+
+      // Apply wheel torque
+      const torque = gas ? 0.00035 : 0;
+      if(gas) {
+        wheelR.applyForce({x: torque, y:0});
+        wheelF.applyForce({x: torque, y:0});
+      }
+      if(brake){
+        // light opposite force
+        wheelR.applyForce({x:-0.00025, y:0});
+        wheelF.applyForce({x:-0.00010, y:0});
+      }
+
+      // Air tilt with angular impulse
+      if(left)  this.matter.body.setAngularVelocity(chassis, chassis.angularVelocity - 0.0035);
+      if(right) this.matter.body.setAngularVelocity(chassis, chassis.angularVelocity + 0.0035);
+
+      // Follow
+      const cx = chassis.position.x, cy = chassis.position.y;
+      this.followTarget.setPosition(cx, cy-60);
+
+      // Reset if fallen
+      if(cy > 1600 || this.keys.R.isDown){
+        const startX = this.startX || 100;
+        this.resetBike(startX, -80);
+      }
+    }
+
+    buildBike(x, y, color=0xff3333){
+      const M = this.matter;
+      const chassis = M.add.rectangle(x, y, 90, 22, { chamfer:{radius:6}, friction:0.7, frictionAir:0.002, density:0.004 });
+      const wheelR = M.add.circle(x+28, y+18, 18, { friction:0.9, restitution:0.1, density:0.004 });
+      const wheelF = M.add.circle(x-28, y+18, 18, { friction:0.9, restitution:0.1, density:0.004 });
+
+      const axFR = M.add.constraint(chassis, wheelR, 18, 0.3, { pointA:{x:28,y:12}, pointB:{x:0,y:0} });
+      const axFF = M.add.constraint(chassis, wheelF, 18, 0.3, { pointA:{x:-28,y:12}, pointB:{x:0,y:0} });
+
+      // Visuals
+      const g = this.add.graphics().setDepth(10);
+      g.fillStyle(color, 1).fillRoundedRect(-45,-11,90,22,6);
+      g.lineStyle(3, 0x000000, 0.6).strokeRoundedRect(-45,-11,90,22,6);
+      const bikeSprite = this.add.container(x,y,[g]);
+      // wheel sprites
+      const wf = this.add.circle(x-28,y+18,18,0x111111).setDepth(9);
+      const wr = this.add.circle(x+28,y+18,18,0x111111).setDepth(9);
+      const hubF = this.add.circle(x-28,y+18,4,0xffffff).setDepth(10);
+      const hubR = this.add.circle(x+28,y+18,4,0xffffff).setDepth(10);
+
+      // Link visuals to physics
+      this.matter.world.on('afterupdate', ()=>{
+        bikeSprite.setPosition(chassis.position.x, chassis.position.y);
+        bikeSprite.setRotation(chassis.angle);
+        wf.setPosition(wheelF.position.x, wheelF.position.y).setRotation(wheelF.angle);
+        wr.setPosition(wheelR.position.x, wheelR.position.y).setRotation(wheelR.angle);
+        hubF.setPosition(wheelF.position.x, wheelF.position.y).setRotation(wheelF.angle);
+        hubR.setPosition(wheelR.position.x, wheelR.position.y).setRotation(wheelR.angle);
+      });
+
+      return { chassis, wheelF, wheelR, visuals:{bikeSprite,wf,wr,hubF,hubR} };
+    }
+
+    resetBike(x, y){
+      const { chassis, wheelF, wheelR } = this.bike;
+      this.matter.body.setPosition(chassis, {x, y});
+      this.matter.body.setAngle(chassis, 0);
+      this.matter.body.setVelocity(chassis, {x:0,y:0});
+      this.matter.body.setAngularVelocity(chassis, 0);
+      this.matter.body.setPosition(wheelF, {x:x-28, y:y+18});
+      this.matter.body.setVelocity(wheelF, {x:0,y:0});
+      this.matter.body.setAngularVelocity(wheelF, 0);
+      this.matter.body.setPosition(wheelR, {x:x+28, y:y+18});
+      this.matter.body.setVelocity(wheelR, {x:0,y:0});
+      this.matter.body.setAngularVelocity(wheelR, 0);
+    }
+
+    addGroundSegment(points, opts={}){
+      // points: [ [x,y], ... ] creates a chain of static bodies
+      const color = opts.color ?? 0x22222a;
+      const g = this.add.graphics().setDepth(1);
+      g.lineStyle(4, 0x8b2635, 0.6);
+      g.fillStyle(color, 1);
+      for(let i=0;i<points.length-1;i++){
+        const [x1,y1]=points[i], [x2,y2]=points[i+1];
+        // rectangular edge
+        const midx=(x1+x2)/2, midy=(y1+y2)/2;
+        const dx=x2-x1, dy=y2-y1, len=Math.hypot(dx,dy), ang=Math.atan2(dy,dx);
+        const body = this.matter.add.rectangle(midx, midy, len, 12, { isStatic:true, angle:ang, friction:1 });
+        g.save(); g.translateCanvas(midx,midy); g.rotateCanvas(ang);
+        g.fillRect(-len/2, -10, len, 20); g.strokeRect(-len/2, -10, len, 20);
+        g.restore();
+      }
+    }
+
+    addLoop(x,y,r){
+      // Visual ring + physics using several static edges
+      const segs=28, thick=18;
+      const g=this.add.graphics().setDepth(1);
+      g.lineStyle(4,0xff4d4d,0.9).strokeCircle(x,y,r);
+      for(let i=0;i<segs;i++){
+        const a1=(i/segs)*Math.PI*2, a2=((i+1)/segs)*Math.PI*2;
+        const mx = x + Math.cos((a1+a2)/2)*(r);
+        const my = y + Math.sin((a1+a2)/2)*(r);
+        const ang = (a1+a2)/2 + Math.PI/2;
+        const len = (2*Math.PI*r)/segs;
+        this.matter.add.rectangle(mx,my, len, thick, {isStatic:true, angle:ang, friction:1});
+      }
+    }
+
+    addRamp(x,y,w,h,flip=false){
+      // simple triangular ramp
+      const g=this.add.graphics().setDepth(1);
+      const points = flip ? [[x,y],[x+w,y],[x,y-h]] : [[x,y],[x+w,y],[x+w,y-h]];
+      g.fillStyle(0x23232b,1).fillPoints(points.map(p=>new Phaser.Geom.Point(p[0],p[1])), true);
+      this.matter.add.fromVertices(0,0, points, {isStatic:true, friction:1}, true, 0.01, 10)
+          .forEach(b=>this.matter.body.setPosition(b, {x:0,y:0})); // already absolute
+    }
+
+    addSpeedPad(x,y,w=120){
+      const g=this.add.graphics().setDepth(0);
+      g.fillStyle(0x2aff9b,0.7).fillRoundedRect(x-w/2,y-6,w,12,6);
+      const sensor = this.matter.add.rectangle(x, y, w, 12, {isStatic:true, isSensor:true});
+      this.matter.world.on('collisionstart', (e)=>{
+        e.pairs.forEach(p=>{
+          if(p.bodyA===sensor || p.bodyB===sensor){
+            // small boost to chassis
+            const c=this.bike.chassis;
+            this.matter.body.setVelocity(c, {x:c.velocity.x+4, y:c.velocity.y-1});
+          }
+        });
+      });
+    }
+
+    flatGround(length=2600, y=360, step=200){
+      const pts=[];
+      for(let x=0;x<=length;x+=step){ pts.push([x, y]); }
+      this.addGroundSegment(pts);
+      return 0;
+    }
+
+    // === COURSES ===
+    courseInferno(){
+      // Desert theme: sand ramps + one mid loop
+      this.startX = 120;
+      this.flatGround(2600, 380, 220);
+      this.addRamp(260, 380, 180, 90, false);
+      this.addRamp(560, 380, 200, 120, true);
+      this.addLoop(980, 420, 110);
+      this.addRamp(1350, 380, 220, 120, false);
+      this.addRamp(1680, 380, 260, 160, true);
+      this.addSpeedPad(1900, 374);
+      return this.startX;
+    }
+
+    courseSkull(){
+      // Canyon: bone bridges, a tight skull loop, cliff drops
+      this.startX = 140;
+      this.flatGround(3000, 400, 250);
+      // Bone bridges (gaps)
+      this.addGroundSegment([[320,460],[520,460],[720,520]]);
+      this.addGroundSegment([[1100,450],[1300,410],[1500,450]]);
+      this.addLoop(1720, 460, 95);
+      // cliffs
+      this.addRamp(2050, 400, 220, 160, false);
+      this.addRamp(2380, 400, 220, 140, true);
+      return this.startX;
+    }
+
+    courseNeon(){
+      // Neon wasteland: twin loops + speed pads
+      this.startX = 100;
+      this.flatGround(3400, 360, 220);
+      this.addSpeedPad(420, 354);
+      this.addLoop(840, 400, 100);
+      this.addSpeedPad(1120, 354);
+      this.addLoop(1480, 400, 120);
+      this.addRamp(1900, 360, 240, 140, false);
+      this.addRamp(2240, 360, 200, 120, true);
+      this.addSpeedPad(2550, 354);
+      return this.startX;
+    }
+
+    courseHarbor(){
+      // Harbor: crates, pier gaps, spiral-like loop (bigger radius)
+      this.startX = 160;
+      this.flatGround(3200, 390, 240);
+      // crate steps
+      this.addRamp(420, 390, 120, 60, false);
+      this.addRamp(600, 390, 120, 80, false);
+      this.addRamp(800, 390, 160, 120, true);
+      // spiral loop (fat)
+      this.addLoop(1240, 440, 130);
+      // pier gap with kicker
+      this.addRamp(1680, 390, 200, 120, false);
+      this.addGroundSegment([[1960, 420],[2180, 420],[2400, 390]]);
+      return this.startX;
+    }
+  }
+
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'game',
+    width: W, height: H,
+    backgroundColor: '#0b0b0f',
+    physics: { default: 'matter', matter: { gravity:{y:1.2}, enableSleeping:false }},
+    scene: [MainMenu, CourseSelect, Settings, Game]
+  };
+
+  const game = new Phaser.Game(config);
+})();
+</script>
+</body>
+</html>
